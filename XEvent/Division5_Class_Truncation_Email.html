@@ -1,0 +1,66 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Division 5 Class Truncation</title></head><body style="font-family:Calibri,Arial,sans-serif;font-size:11pt;max-width:800px;margin:20px;"><p><strong>Subject:</strong> Division 5 class names are shortened in the Style table: fix needed in the SSIS package query</p>
+<p>Hi [Name],</p>
+<p>I found a data quality problem in the <code style="font-family:Consolas,monospace;">Style</code> table (database WSS_APTOS on AZUSW1APSQL03). It needs a change in the SSIS package query by the developer who owns it. Details are below.</p>
+<p><strong>1. The problem</strong></p>
+<p>In Division 5 (Candy), the <code style="font-family:Consolas,monospace;">Class</code> column in <code style="font-family:Consolas,monospace;">dbo.Style</code> holds shortened names. The first letters are missing:</p>
+<table style="border-collapse:collapse;margin:8px 0;">
+<thead>
+<tr>
+<th style="border:1px solid #999;padding:4px 10px;background:#f0f0f0;text-align:left;">Full class name (correct)</th>
+<th style="border:1px solid #999;padding:4px 10px;background:#f0f0f0;text-align:left;">Value in Style.Class (wrong)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="border:1px solid #999;padding:4px 10px;">CHOCOLATE</td>
+<td style="border:1px solid #999;padding:4px 10px;">COLATE</td>
+</tr>
+<tr>
+<td style="border:1px solid #999;padding:4px 10px;">FRUITY</td>
+<td style="border:1px solid #999;padding:4px 10px;">RUITY</td>
+</tr>
+<tr>
+<td style="border:1px solid #999;padding:4px 10px;">ENERGY</td>
+<td style="border:1px solid #999;padding:4px 10px;">NERGY</td>
+</tr>
+</tbody>
+</table>
+<p>The full name is stored correctly in the source system and in the <code style="font-family:Consolas,monospace;">ClassLabelOrigin</code> column of the same table. Only the <code style="font-family:Consolas,monospace;">Class</code> column is affected. I've confirmed all three examples in the data. [Add: "This affects X classes and Y style rows in Division 5."]</p>
+<p><strong>2. How the data gets there</strong></p>
+<ol>
+<li>Every day at 05:00, a SQL Agent job on AZUSW1APSQL03 runs the SSIS package <code style="font-family:Consolas,monospace;">ItemMasterImport_Daily0500</code>.</li>
+<li>The package empties <code style="font-family:Consolas,monospace;">dbo.Style</code> and reloads it in full.</li>
+<li>The data comes from the <code style="font-family:Consolas,monospace;">me_wsl_01</code> database on dbsvr1-ws-mtl,30001 through a query named <code style="font-family:Consolas,monospace;">Pull Style</code>.</li>
+<li>That query builds <code style="font-family:Consolas,monospace;">Class</code> by keeping only the last few characters of the class label. The number of characters depends on the class code, the sub-department and the division.</li>
+</ol>
+<p><strong>3. Root cause</strong></p>
+<p>The package was written by Chaw (WSS\chtwe) and created in January 2022. Division 5 was not considered when the <code style="font-family:Consolas,monospace;">Pull Style</code> query was written, so it has no rule of its own. Division 5 labels fall under the general rules meant for other divisions. For example, a class code ending in <code style="font-family:Consolas,monospace;">03</code> outside Division 4 keeps the last 6 characters of the label. <code style="font-family:Consolas,monospace;">CHOCOLATE</code> has 9 characters, so it becomes <code style="font-family:Consolas,monospace;">COLATE</code>. The same rules turn <code style="font-family:Consolas,monospace;">FRUITY</code> into <code style="font-family:Consolas,monospace;">RUITY</code> and <code style="font-family:Consolas,monospace;">ENERGY</code> into <code style="font-family:Consolas,monospace;">NERGY</code>.</p>
+<p>The source data, the server and the daily load are all working as designed. The query's rules don't cover Division 5.</p>
+<p><strong>4. Impact</strong></p>
+<ul>
+<li>Any report, dashboard or process that reads <code style="font-family:Consolas,monospace;">Class</code> from <code style="font-family:Consolas,monospace;">dbo.Style</code> shows or groups Division 5 classes under the wrong names.</li>
+<li>The <code style="font-family:Consolas,monospace;">ItemMaster</code> table is loaded by the same package using the full label, so <code style="font-family:Consolas,monospace;">Style</code> and <code style="font-family:Consolas,monospace;">ItemMaster</code> disagree for Division 5.</li>
+<li>No data is lost. The correct values exist in the source and in <code style="font-family:Consolas,monospace;">ClassLabelOrigin</code>.</li>
+</ul>
+<p><strong>5. Change required in the <code style="font-family:Consolas,monospace;">Pull Style</code> query</strong></p>
+<p>In the <code style="font-family:Consolas,monospace;">Insert Style</code> data flow of <code style="font-family:Consolas,monospace;">ItemMasterImport_Daily0500</code>, open the <code style="font-family:Consolas,monospace;">Pull Style</code> source and add this line as the first <code style="font-family:Consolas,monospace;">when</code> of the <code style="font-family:Consolas,monospace;">Class</code> expression:</p>
+<pre style="background:#f5f5f5;border:1px solid #ccc;padding:8px;font-family:Consolas,monospace;font-size:10pt;"><code class="language-sql">Case when Division=5 then ClassLabel          -- new line
+     when Division=4 and Right(Class,2)=02 then Right(ClassLabel,6)
+     when Division&lt;&gt;4 and Right(Class,2)=02 then Right(ClassLabel,5)
+     ... all existing rules unchanged ...
+     else ClassLabel
+End as Class,
+</code></pre>
+<p>It must be the first rule, because SQL evaluates the rules in order and the existing rules would otherwise match Division 5 first. Divisions 1 to 4 are not affected. The <code style="font-family:Consolas,monospace;">SubDept</code> and <code style="font-family:Consolas,monospace;">ClassLabelUpdate</code> columns already return the full label for Division 5, so they need no change. No column names, order or data types change, so the destination mapping stays the same.</p>
+<p>I tested the new rule against the data and it returns the full names for Division 5.</p>
+<p><strong>6. Points for the developer</strong></p>
+<ul>
+<li>Confirm that the deployed package (SSISDB, file system or MSDB, as the Agent job uses) is the one being edited.</li>
+<li>The package empties <code style="font-family:Consolas,monospace;">Style</code> before reloading it, so deploy outside the 05:00 run and keep a copy of the current package for rollback.</li>
+<li>After the first run, check that no Division 5 row has <code style="font-family:Consolas,monospace;">Class</code> different from <code style="font-family:Consolas,monospace;">ClassLabelOrigin</code>, and that row counts match the previous day.</li>
+</ul>
+<p><strong>7. Request</strong></p>
+<p>Please approve this change and assign it to the package's developer [name/team], with a target date of [date].</p>
+<p>Thanks,
+[Your name]
+[Title / team]</p></body></html>
