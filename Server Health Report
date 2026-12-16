@@ -1,0 +1,60 @@
+-- Run in SSMS on AZUSW1SQLCMS01. Read-only inventory, no email.
+USE DBMonitor;
+SET NOCOUNT ON;
+IF OBJECT_ID('tempdb..#liveDrives') IS NOT NULL DROP TABLE #liveDrives;
+IF OBJECT_ID('tempdb..#driveSources') IS NOT NULL DROP TABLE #driveSources;
+CREATE TABLE #liveDrives(sid int, path nvarchar(512) COLLATE DATABASE_DEFAULT, capacity float, freeGB float, method varchar(25));
+CREATE TABLE #driveSources(sid int, target sysname, route sysname, notes nvarchar(max));
+DECLARE @id int,@host sysname,@link sysname,@local bit,@notes nvarchar(max),@sql nvarchar(max),@q nvarchar(4000),@step int;
+DECLARE drive_hosts CURSOR LOCAL FAST_FORWARD FOR SELECT ServerID,ServerName FROM dbo.tServer;
+OPEN drive_hosts;
+FETCH NEXT FROM drive_hosts INTO @id,@host;
+WHILE @@FETCH_STATUS=0
+BEGIN
+ SET @local=CASE WHEN @host IN (CONVERT(sysname,SERVERPROPERTY('ServerName')),@@SERVERNAME,CONVERT(sysname,SERVERPROPERTY('MachineName'))) THEN 1 ELSE 0 END;
+ SET @link=NULL;
+ SET @notes=N'';
+ IF @local=0
+ SELECT TOP(1) @link=name FROM sys.servers
+ WHERE server_id>0 AND is_linked=1 AND is_data_access_enabled=1 AND provider IN ('MSOLEDBSQL','MSOLEDBSQL19','SQLNCLI','SQLNCLI10','SQLNCLI11','SQLOLEDB')
+ AND (name COLLATE DATABASE_DEFAULT=@host OR data_source COLLATE DATABASE_DEFAULT=@host)
+ ORDER BY CASE WHEN name COLLATE DATABASE_DEFAULT=@host THEN 0 ELSE 1 END;
+ IF @local=0 AND @link IS NULL SET @notes=N'No matching enabled SQL linked server. Use the Windows collector for this host.';
+ ELSE
+ BEGIN
+ SET @step=1;
+ WHILE @step<=2
+ BEGIN
+ SET @q=CASE WHEN @step=1 THEN N'SELECT CONVERT(nvarchar(512),fixed_drive_path) AS mountPath, CAST(NULL AS float) AS capacityGB, CONVERT(float,free_space_in_bytes)/1073741824 AS freeGB FROM sys.dm_os_enumerate_fixed_drives'
+ ELSE N'SELECT CONVERT(nvarchar(512),v.volume_mount_point) AS mountPath,MAX(CONVERT(float,v.total_bytes))/1073741824 AS capacityGB,MIN(CONVERT(float,v.available_bytes))/1073741824 AS freeGB FROM sys.master_files AS f CROSS APPLY sys.dm_os_volume_stats(f.database_id,f.file_id) AS v WHERE f.state=0 AND v.volume_mount_point IS NOT NULL GROUP BY v.volume_mount_point' END;
+ SET @sql=N'INSERT #liveDrives SELECT @i,mountPath,capacityGB,freeGB,@m FROM '+
+ CASE WHEN @local=1 THEN N'('+@q+N') AS x' ELSE N'OPENQUERY('+QUOTENAME(@link)+N','''+REPLACE(@q,'''','''''')+N''') AS x' END;
+ BEGIN TRY
+ DECLARE @method varchar(25)=CASE WHEN @step=1 THEN 'Fixed drive' ELSE 'SQL volume' END;
+ EXEC sys.sp_executesql @sql,N'@i int,@m varchar(25)',@i=@id,@m=@method;
+ IF NOT EXISTS(SELECT 1 FROM #liveDrives WHERE sid=@id AND method=@method) SET @notes+=CONCAT(@method,N' returned no rows. ');
+ END TRY
+ BEGIN CATCH
+ SET @notes+=CONCAT(CASE WHEN @step=1 THEN 'Fixed drive' ELSE 'SQL volume' END,N' query failed. ',ERROR_MESSAGE(),N' ');
+ END CATCH;
+ SET @step+=1;
+ END;
+ END;
+ INSERT #driveSources VALUES(@id,@host,CASE WHEN @local=1 THEN N'Local SQL' ELSE @link END,@notes);
+ FETCH NEXT FROM drive_hosts INTO @id,@host;
+END;
+CLOSE drive_hosts;
+DEALLOCATE drive_hosts;
+;WITH normalized AS (
+ SELECT sid,CASE WHEN LEN(path)=2 AND RIGHT(path,1)=':' THEN path+N'\' ELSE path END AS mount,capacity,freeGB FROM #liveDrives
+), disks AS (
+ SELECT sid,mount,MAX(capacity) totalGB,COALESCE(MAX(CASE WHEN capacity IS NOT NULL THEN freeGB END),MAX(freeGB)) freeGB FROM normalized GROUP BY sid,mount
+)
+SELECT s.target AS [Server],d.mount AS Drive,CAST(totalGB AS decimal(20,2)) TotalGB,
+ CAST(totalGB-freeGB AS decimal(20,2)) UsedGB,CAST(freeGB AS decimal(20,2)) FreeGB,
+ CAST(100*freeGB/NULLIF(totalGB,0) AS decimal(8,2)) FreePercent,
+ CASE WHEN d.sid IS NULL THEN 'No live readings - see second grid' WHEN totalGB IS NULL THEN 'Capacity unavailable' ELSE 'SQL volume' END AS Coverage
+ FROM #driveSources s LEFT JOIN disks d ON d.sid=s.sid ORDER BY s.target,d.mount;
+SELECT target AS [Server],route,notes FROM #driveSources ORDER BY target;
+DROP TABLE #driveSources;
+DROP TABLE #liveDrives;
