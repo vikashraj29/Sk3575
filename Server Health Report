@@ -1,14 +1,111 @@
--- Run in SSMS on AZUSW1SQLCMS01. Read-only inventory, no email.
-USE DBMonitor;
+-- Execute on AZUSW1SQLCMS01. Default sends one report. Change @SendMail to 0 for preview.
+USE [DBMonitor];
 SET NOCOUNT ON;
+DECLARE @SendMail bit=1;
+DECLARE @last date=(SELECT MAX(DateCreated) FROM dbo.tDBGrowth);
+IF @last IS NULL THROW 50001,'No growth readings. No email queued.',1;
+DECLARE @first date=DATEADD(day,-89,@last), @id int, @rc int,
+ @html nvarchar(max), @bars nvarchar(max), @rows nvarchar(max), @subject nvarchar(255);
+IF OBJECT_ID('tempdb..#GrowthMailDaily') IS NOT NULL DROP TABLE #GrowthMailDaily;
+;WITH ranked AS (
+ SELECT ServerID,strDBName,CONVERT(date,DateCreated) AS dt,DBSize_MB,
+ ROW_NUMBER() OVER(PARTITION BY ServerID,strDBName,CONVERT(date,DateCreated)
+ ORDER BY DateCreated DESC,DBGrowthID DESC) AS rn
+ FROM dbo.tDBGrowth WHERE DateCreated>=@first AND DateCreated<DATEADD(day,1,@last)
+)
+SELECT ServerID,strDBName,dt,CAST(DBSize_MB AS decimal(26,5))/1024.0 AS gb
+INTO #GrowthMailDaily FROM ranked WHERE rn=1;
+IF NOT EXISTS(SELECT 1 FROM #GrowthMailDaily) OR EXISTS(
+ SELECT 1 FROM #GrowthMailDaily WHERE gb IS NULL OR gb<0 OR strDBName IS NULL OR ServerID IS NULL)
+ THROW 50002,'Missing or invalid measurements. No email queued.',1;
+DECLARE @peak decimal(28,6)=(SELECT MAX(total) FROM
+ (SELECT SUM(gb) total FROM #GrowthMailDaily GROUP BY dt) t);
+IF OBJECT_ID('tempdb..#GrowthDetails') IS NOT NULL DROP TABLE #GrowthDetails;
+;WITH bounds AS (
+ SELECT ServerID,strDBName,MIN(dt) d1,MAX(dt) d2,COUNT(*) readings
+ FROM #GrowthMailDaily GROUP BY ServerID,strDBName
+)
+SELECT CONCAT(COALESCE(s.ServerName,N'Unknown'),N' [',b.ServerID,N']') hostLabel,
+ b.strDBName dbLabel,b.d1,b.d2,b.readings,a.gb gbStart,z.gb gbEnd,
+ CASE WHEN b.d2>b.d1 THEN z.gb-a.gb END gain,
+ CASE WHEN b.d2>b.d1 THEN 100.0*(z.gb-a.gb)/NULLIF(a.gb,0) END pct
+INTO #GrowthDetails
+FROM bounds b
+JOIN #GrowthMailDaily a ON a.ServerID=b.ServerID AND a.strDBName=b.strDBName AND a.dt=b.d1
+JOIN #GrowthMailDaily z ON z.ServerID=b.ServerID AND z.strDBName=b.strDBName AND z.dt=b.d2
+LEFT JOIN dbo.tServer s ON b.ServerID=s.ServerID;
+DECLARE @top nvarchar(max),@summary nvarchar(max),@largest float=(SELECT MAX(gain) FROM #GrowthDetails);
+;WITH daily AS (
+ SELECT dt,SUM(gb) total,COUNT(*) dbs FROM #GrowthMailDaily GROUP BY dt
+), samples AS (
+ SELECT *,ROW_NUMBER() OVER(ORDER BY dt DESC) pos FROM daily
+)
+SELECT @bars=(SELECT CONCAT(N'<tr><td>',CONVERT(char(10),dt,23),N'</td><td>',dbs,N'</td><td>',CAST(total AS decimal(24,2)),N'</td><td><table cellpadding="0" cellspacing="0" width="',
+ COALESCE(CEILING(220.0*CONVERT(float,total)/NULLIF(@peak,0)),1),
+ N'"><tr><td bgcolor="#147D76" height="14" style="font-size:1px">&nbsp;</td></tr></table></td></tr>')
+ FROM samples WHERE pos%7=1 OR dt=(SELECT MIN(dt) FROM daily)
+ ORDER BY dt FOR XML PATH(''),TYPE).value('.','nvarchar(max)');
+SELECT @top=(SELECT TOP (10) CONCAT(N'<tr><td>',(SELECT g.hostLabel AS [text()] FOR XML PATH('')),N'</td><td>',
+ (SELECT g.dbLabel AS [text()] FOR XML PATH('')),N'</td><td>+',CAST(gain AS decimal(24,2)),
+ N'</td><td><table cellpadding="0" cellspacing="0" width="',CEILING(220.0*gain/NULLIF(@largest,0)),
+ N'"><tr><td bgcolor="#3267C4" height="14" style="font-size:1px">&nbsp;</td></tr></table></td></tr>')
+ FROM #GrowthDetails g WHERE gain>0 ORDER BY gain DESC,hostLabel,dbLabel FOR XML PATH(''),TYPE).value('.','nvarchar(max)');
+SELECT @summary=CONVERT(nvarchar(max),(
+ SELECT hostLabel AS td,'',COUNT(*) AS td,'',CAST(SUM(gbEnd) AS decimal(24,2)) AS td,'',
+ SUM(CASE WHEN gain>0 THEN 1 ELSE 0 END) AS td,'',SUM(CASE WHEN gain<0 THEN 1 ELSE 0 END) AS td
+ FROM #GrowthDetails WHERE d2=@last GROUP BY hostLabel ORDER BY SUM(gbEnd) DESC FOR XML PATH('tr'),TYPE));
+SELECT @rows=CONVERT(nvarchar(max),(
+ SELECT hostLabel AS td,'',dbLabel AS td,'',CONVERT(char(10),d1,23) AS td,'',
+ CONVERT(char(10),d2,23) AS td,'',readings AS td,'',CAST(gbStart AS decimal(24,2)) AS td,'',
+ CAST(gbEnd AS decimal(24,2)) AS td,'',COALESCE(CONVERT(nvarchar(40),CAST(gain AS decimal(24,2))),N'N/A') AS td,'',
+ COALESCE(CONVERT(nvarchar(40),CAST(pct AS decimal(30,2)))+N'%',N'N/A') AS td
+ FROM #GrowthDetails ORDER BY gain DESC,hostLabel,dbLabel FOR XML PATH('tr'),TYPE));
+DROP TABLE #GrowthDetails;
+DROP TABLE #GrowthMailDaily;
+IF OBJECT_ID('tempdb..#ReportDrives') IS NOT NULL DROP TABLE #ReportDrives;
 IF OBJECT_ID('tempdb..#liveDrives') IS NOT NULL DROP TABLE #liveDrives;
 IF OBJECT_ID('tempdb..#driveSources') IS NOT NULL DROP TABLE #driveSources;
 CREATE TABLE #liveDrives(sid int, path nvarchar(512) COLLATE DATABASE_DEFAULT, capacity float, freeGB float, method varchar(25));
 CREATE TABLE #driveSources(sid int, target sysname, route sysname, notes nvarchar(max));
-DECLARE @id int,@host sysname,@link sysname,@local bit,@notes nvarchar(max),@sql nvarchar(max),@q nvarchar(4000),@step int;
+DECLARE @serverKey int,@host sysname,@link sysname,@local bit,@notes nvarchar(max),@sql nvarchar(max),@q nvarchar(4000),@step int;
+-- Daily health checks are read-only and independent of each other.
+IF OBJECT_ID('tempdb..#DailyFindings') IS NOT NULL DROP TABLE #DailyFindings;
+CREATE TABLE #DailyFindings(sid int,k int,item nvarchar(512),info nvarchar(512));
+DECLARE @checks TABLE(k int PRIMARY KEY, label nvarchar(40), statementText nvarchar(4000));
+INSERT @checks VALUES
+(6,N'Instance / version',N'SELECT CAST(SERVERPROPERTY(''ServerName'') AS nvarchar(128)) AS item,CAST(SERVERPROPERTY(''ProductVersion'') AS nvarchar(128)) AS info'),
+(1,N'Uptime',N'SELECT CAST(''Start time'' AS nvarchar(512)) AS item,CAST(N''''+CONVERT(nvarchar(12),DATEDIFF(minute,sqlserver_start_time,GETDATE())/60)+N''h ''+CONVERT(nvarchar(2),DATEDIFF(minute,sqlserver_start_time,GETDATE())%60)+N''m'' AS nvarchar(512)) AS info FROM sys.dm_os_sys_info'),
+(2,N'DB state',N'SELECT CONVERT(nvarchar(512),name) AS item, CONVERT(nvarchar(512),state_desc) AS info FROM sys.databases WHERE state<>0'),
+(3,N'Full backup',N'SELECT CONVERT(nvarchar(512),d.name) AS item,CONVERT(nvarchar(512),COALESCE(CONVERT(nvarchar(19),b.finished,120),N''No local full backup recorded'')) AS info
+FROM sys.databases d OUTER APPLY (SELECT MAX(backup_finish_date) finished FROM msdb.dbo.backupset WHERE database_name=d.name AND type=''D'' AND is_copy_only=0 AND backup_finish_date IS NOT NULL) b
+WHERE d.database_id>4 AND d.state=0 AND d.source_database_id IS NULL AND (b.finished IS NULL OR b.finished<DATEADD(hour,-24,GETDATE()))'),
+(4,N'Failed jobs',N'SELECT CAST(j.name AS nvarchar(512)) AS item,
+ CAST(CONVERT(nvarchar(20),COUNT_BIG(*))+N'' failed runs in 24h'' AS nvarchar(512)) AS info
+ FROM msdb.dbo.sysjobhistory h JOIN msdb.dbo.sysjobs j ON j.job_id=h.job_id
+ WHERE h.step_id=0 AND h.run_status=0
+ AND h.run_date>=CONVERT(int,CONVERT(char(8),DATEADD(day,-1,GETDATE()),112))
+ AND CONVERT(bigint,h.run_date)*1000000+h.run_time BETWEEN
+ CONVERT(bigint,CONVERT(char(8),DATEADD(day,-1,GETDATE()),112)+REPLACE(CONVERT(char(8),GETDATE(),108),'':'',''''))
+ AND CONVERT(bigint,CONVERT(char(8),GETDATE(),112)+REPLACE(CONVERT(char(8),GETDATE(),108),'':'',''''))
+ GROUP BY h.job_id,j.name'),
+(5,N'Blocking',N'SELECT CONVERT(nvarchar(512),CONCAT(N''Session '',session_id,N'' blocked by '',blocking_session_id)) AS item,CONVERT(nvarchar(512),CONCAT(DB_NAME(database_id),N'' / '',wait_type,N'' / '',wait_time,N'' ms'')) AS info FROM sys.dm_exec_requests WHERE blocking_session_id>0 AND session_id<>@@SPID');
+DECLARE @retry TABLE(k int,statementText nvarchar(4000));
+INSERT @retry VALUES(1,N'SELECT CAST(''Start time'' AS nvarchar(512)) AS item,CAST(N''Approx. ''+CONVERT(nvarchar(12),DATEDIFF(minute,create_date,GETDATE())/60)+N''h ''+CONVERT(nvarchar(2),DATEDIFF(minute,create_date,GETDATE())%60)+N''m'' AS nvarchar(512)) AS info FROM master.sys.databases WHERE database_id=2'),(4,N'SELECT CAST(h.job_id AS nvarchar(512)) AS item,
+ CAST(CONVERT(nvarchar(20),COUNT_BIG(*))+N'' failed runs in 24h'' AS nvarchar(512)) AS info
+ FROM msdb.dbo.sysjobhistory h 
+ WHERE h.step_id=0 AND h.run_status=0
+ AND h.run_date>=CONVERT(int,CONVERT(char(8),DATEADD(day,-1,GETDATE()),112))
+ AND CONVERT(bigint,h.run_date)*1000000+h.run_time BETWEEN
+ CONVERT(bigint,CONVERT(char(8),DATEADD(day,-1,GETDATE()),112)+REPLACE(CONVERT(char(8),GETDATE(),108),'':'',''''))
+ AND CONVERT(bigint,CONVERT(char(8),GETDATE(),112)+REPLACE(CONVERT(char(8),GETDATE(),108),'':'',''''))
+ GROUP BY h.job_id');
+DECLARE @attempt int,@failure nvarchar(4000),@firstError nvarchar(4000);
+DECLARE @log TABLE(sid int,k int,attempt int,problem nvarchar(4000));
+DECLARE @runs TABLE(sid int,k int,problem nvarchar(4000));
+DECLARE @healthSummary nvarchar(max),@details nvarchar(max),@healthNote nvarchar(500),@checkNo int;
 DECLARE drive_hosts CURSOR LOCAL FAST_FORWARD FOR SELECT ServerID,ServerName FROM dbo.tServer;
 OPEN drive_hosts;
-FETCH NEXT FROM drive_hosts INTO @id,@host;
+FETCH NEXT FROM drive_hosts INTO @serverKey,@host;
 WHILE @@FETCH_STATUS=0
 BEGIN
  SET @local=CASE WHEN @host IN (CONVERT(sysname,SERVERPROPERTY('ServerName')),@@SERVERNAME,CONVERT(sysname,SERVERPROPERTY('MachineName'))) THEN 1 ELSE 0 END;
@@ -31,8 +128,8 @@ BEGIN
  CASE WHEN @local=1 THEN N'('+@q+N') AS x' ELSE N'OPENQUERY('+QUOTENAME(@link)+N','''+REPLACE(@q,'''','''''')+N''') AS x' END;
  BEGIN TRY
  DECLARE @method varchar(25)=CASE WHEN @step=1 THEN 'Fixed drive' ELSE 'SQL volume' END;
- EXEC sys.sp_executesql @sql,N'@i int,@m varchar(25)',@i=@id,@m=@method;
- IF NOT EXISTS(SELECT 1 FROM #liveDrives WHERE sid=@id AND method=@method) SET @notes+=CONCAT(@method,N' returned no rows. ');
+ EXEC sys.sp_executesql @sql,N'@i int,@m varchar(25)',@i=@serverKey,@m=@method;
+ IF NOT EXISTS(SELECT 1 FROM #liveDrives WHERE sid=@serverKey AND method=@method) SET @notes+=CONCAT(@method,N' returned no rows. ');
  END TRY
  BEGIN CATCH
  SET @notes+=CONCAT(CASE WHEN @step=1 THEN 'Fixed drive' ELSE 'SQL volume' END,N' query failed. ',ERROR_MESSAGE(),N' ');
@@ -40,8 +137,40 @@ BEGIN
  SET @step+=1;
  END;
  END;
- INSERT #driveSources VALUES(@id,@host,CASE WHEN @local=1 THEN N'Local SQL' ELSE @link END,@notes);
- FETCH NEXT FROM drive_hosts INTO @id,@host;
+ SET @checkNo=1;
+ WHILE @checkNo<=6
+ BEGIN
+  SELECT @q=statementText FROM @checks WHERE k=@checkNo;
+  SET @attempt=1;
+  SET @firstError=NULL;
+  WHILE 1=1
+  BEGIN
+   SET @failure=NULL;
+   IF @local=0 AND @link IS NULL SET @failure=N'No linked server route';
+   ELSE
+   BEGIN TRY
+   SET @sql=N'INSERT #DailyFindings SELECT @i,@k,x.item,x.info FROM '+
+    CASE WHEN @local=1 THEN N'('+@q+N') x' ELSE N'OPENQUERY('+QUOTENAME(@link)+N','''+REPLACE(@q,'''','''''')+N''') x' END;
+   EXEC sys.sp_executesql @sql,N'@i int,@k int',@i=@serverKey,@k=@checkNo;
+    IF @checkNo IN (1,6) AND NOT EXISTS(SELECT 1 FROM #DailyFindings WHERE sid=@serverKey AND k=@checkNo AND info IS NOT NULL)
+     SET @failure=N'No reading returned';
+   END TRY
+   BEGIN CATCH
+    SET @failure=CONCAT(ERROR_NUMBER(),N' - ',ERROR_MESSAGE());
+   END CATCH;
+   INSERT @log VALUES(@serverKey,@checkNo,@attempt,@failure);
+   IF @failure IS NULL BREAK;
+   DELETE FROM #DailyFindings WHERE sid=@serverKey AND k=@checkNo;
+   IF @attempt=2 OR @checkNo NOT IN (1,4) OR (@local=0 AND @link IS NULL) BREAK;
+   SET @firstError=@failure;
+   SET @attempt=2;
+   SELECT @q=statementText FROM @retry WHERE k=@checkNo;
+  END;
+  INSERT @runs VALUES(@serverKey,@checkNo,CASE WHEN @failure IS NULL THEN NULL WHEN @firstError IS NULL THEN @failure ELSE CONCAT(LEFT(@firstError,450),N' / Retry: ',LEFT(@failure,450)) END);
+  SET @checkNo+=1;
+ END;
+ INSERT #driveSources VALUES(@serverKey,@host,CASE WHEN @local=1 THEN N'Local SQL' ELSE @link END,@notes);
+ FETCH NEXT FROM drive_hosts INTO @serverKey,@host;
 END;
 CLOSE drive_hosts;
 DEALLOCATE drive_hosts;
@@ -50,11 +179,94 @@ DEALLOCATE drive_hosts;
 ), disks AS (
  SELECT sid,mount,MAX(capacity) totalGB,COALESCE(MAX(CASE WHEN capacity IS NOT NULL THEN freeGB END),MAX(freeGB)) freeGB FROM normalized GROUP BY sid,mount
 )
-SELECT s.target AS [Server],d.mount AS Drive,CAST(totalGB AS decimal(20,2)) TotalGB,
- CAST(totalGB-freeGB AS decimal(20,2)) UsedGB,CAST(freeGB AS decimal(20,2)) FreeGB,
- CAST(100*freeGB/NULLIF(totalGB,0) AS decimal(8,2)) FreePercent,
- CASE WHEN d.sid IS NULL THEN 'No live readings - see second grid' WHEN totalGB IS NULL THEN 'Capacity unavailable' ELSE 'SQL volume' END AS Coverage
- FROM #driveSources s LEFT JOIN disks d ON d.sid=s.sid ORDER BY s.target,d.mount;
+SELECT s.sid,s.target AS hostLabel,d.mount,
+ CASE WHEN d.totalGB>0 AND d.freeGB BETWEEN 0 AND d.totalGB THEN d.totalGB END AS t,
+ d.freeGB AS f,
+ CASE WHEN d.totalGB>0 AND d.freeGB BETWEEN 0 AND d.totalGB THEN 100.0*d.freeGB/d.totalGB END AS pct
+INTO #ReportDrives FROM #driveSources s LEFT JOIN disks d ON d.sid=s.sid;
+DECLARE @disk nvarchar(max),@note nvarchar(1000),@diskSummary nvarchar(max),
+ @maxFree float=(SELECT MAX(f) FROM #ReportDrives);
+SELECT hostLabel AS [Server],mount AS Drive,CAST(t AS decimal(20,2)) TotalGB,
+ CAST(t-f AS decimal(20,2)) UsedGB,CAST(f AS decimal(20,2)) FreeGB,CAST(pct AS decimal(8,2)) FreePercent,
+ CASE WHEN f IS NULL THEN 'Unavailable' WHEN t IS NULL THEN 'Free space only' ELSE 'SQL volume' END Coverage
+FROM #ReportDrives ORDER BY hostLabel,mount;
 SELECT target AS [Server],route,notes FROM #driveSources ORDER BY target;
+IF NOT EXISTS(SELECT 1 FROM #ReportDrives WHERE f IS NOT NULL)
+ THROW 50005,'No live readings. Check the routes grid. No email queued.',1;
+SELECT @note=CONCAT(N'Collected ',CONVERT(char(19),SYSDATETIME(),120),N' (SQL Server time). ',
+ COUNT(f),N' drive readings across ',COUNT(DISTINCT CASE WHEN f IS NOT NULL THEN sid END),N' of ',COUNT(DISTINCT sid),
+ N' registered servers. ',COUNT(f)-COUNT(t),N' drives report free space only. ',(SELECT COUNT(*) FROM #driveSources WHERE LEN(notes)>0),N' server queries have notes in the SSMS results.') FROM #ReportDrives;
+SELECT @diskSummary=CONVERT(nvarchar(max),(
+ SELECT hostLabel AS td,'',COUNT(f) AS td,'',COUNT(t) AS td,'',COUNT(f)-COUNT(t) AS td,'',
+ COALESCE(CONVERT(nvarchar(40),CAST(SUM(f) AS decimal(22,2))),N'N/A') AS td,'',
+ SUM(CASE WHEN pct<10 THEN 1 ELSE 0 END) AS td,'',SUM(CASE WHEN pct>=10 AND pct<20 THEN 1 ELSE 0 END) AS td
+ FROM #ReportDrives GROUP BY sid,hostLabel ORDER BY hostLabel FOR XML PATH('tr'),TYPE));
+SELECT @disk=(SELECT CONCAT(N'<tr><td>',(SELECT d.hostLabel AS [text()] FOR XML PATH('')),N'</td><td>',
+ COALESCE((SELECT d.mount AS [text()] FOR XML PATH('')),N'N/A'),N'</td><td>',
+ COALESCE(CONVERT(nvarchar(40),CAST(t AS decimal(22,2))),N'N/A'),N'</td><td>',
+ COALESCE(CONVERT(nvarchar(40),CAST(t-f AS decimal(22,2))),N'N/A'),N'</td><td><b>',
+ COALESCE(CONVERT(nvarchar(40),CAST(f AS decimal(22,2))),N'N/A'),N'</b></td><td>',
+ CASE WHEN f IS NULL THEN N'N/A' WHEN f=0 THEN N'0' ELSE CONCAT(N'<table cellspacing="0" cellpadding="0" width="',
+ CONVERT(int,CEILING(150*f/NULLIF(@maxFree,0))),N'"><tr><td bgcolor="#3165B0" height="12" style="font-size:1px">&nbsp;</td></tr></table>') END,
+ N'</td><td>',COALESCE(CONVERT(nvarchar(40),CAST(pct AS decimal(6,2)))+N'%',N'N/A'),N'</td><td>',
+ CASE WHEN pct IS NULL THEN N'N/A' WHEN f=t THEN N'0%' ELSE CONCAT(N'<table cellspacing="0" cellpadding="0" width="',
+ CONVERT(int,CEILING(1.2*(100-pct))),N'"><tr><td bgcolor="',CASE WHEN pct<10 THEN '#BF3030' WHEN pct<20 THEN '#BB7200' ELSE '#147D76' END,
+ N'" height="12" style="font-size:1px">&nbsp;</td></tr></table>') END,
+ N'</td><td>',CASE WHEN f IS NULL THEN 'Unavailable' WHEN pct IS NULL THEN 'Free space only' WHEN pct<10 THEN 'Critical' WHEN pct<20 THEN 'Warning' ELSE 'OK' END,
+ N'</td></tr>') FROM #ReportDrives d ORDER BY hostLabel,mount FOR XML PATH(''),TYPE).value('.','nvarchar(max)');
+SELECT s.target AS [Server], c.label AS [Check],r.problem AS ErrorMessage
+FROM @runs r JOIN @checks c ON c.k=r.k JOIN #driveSources s ON s.sid=r.sid WHERE r.problem IS NOT NULL;
+SELECT s.target AS [Server],c.label AS [Check],l.attempt,COALESCE(l.problem,N'Completed') AS Result
+FROM @log l JOIN #driveSources s ON s.sid=l.sid JOIN @checks c ON c.k=l.k ORDER BY s.target,l.k,l.attempt;
+DECLARE @outcomes TABLE(sid int,k int,displayValue nvarchar(512));
+INSERT @outcomes SELECT r.sid,r.k,CASE WHEN r.problem IS NOT NULL THEN N'N/A' WHEN r.k=1 THEN MAX(f.info) ELSE CONVERT(nvarchar(20),COUNT(f.sid)) END
+FROM @runs r LEFT JOIN #DailyFindings f ON f.sid=r.sid AND f.k=r.k GROUP BY r.sid,r.k,r.problem;
+SELECT @healthSummary=CONVERT(nvarchar(max),(
+SELECT s.target AS td,'',COALESCE(MAX(a.item+N' / '+a.info),N'N/A') AS td,'',
+MAX(CASE WHEN o.k=1 THEN o.displayValue END) AS td,'',
+MAX(CASE WHEN o.k=2 THEN o.displayValue END) AS td,'',
+MAX(CASE WHEN o.k=3 THEN o.displayValue END) AS td,'',
+MAX(CASE WHEN o.k=4 THEN o.displayValue END) AS td,'',
+MAX(CASE WHEN o.k=5 THEN o.displayValue END) AS td
+FROM #driveSources s JOIN @outcomes o ON o.sid=s.sid LEFT JOIN #DailyFindings a ON a.sid=s.sid AND a.k=6
+GROUP BY s.sid,s.target ORDER BY s.target FOR XML PATH('tr'),TYPE));
+SELECT @details=CONVERT(nvarchar(max),(
+SELECT TOP(100) s.target AS td,'',c.label AS td,'',COALESCE(f.item,N'Unavailable') AS td,'',
+ CASE WHEN r.problem IS NOT NULL THEN LEFT(r.problem,950) ELSE COALESCE(f.info,N'Unknown') END AS td
+FROM @runs r JOIN #driveSources s ON s.sid=r.sid JOIN @checks c ON c.k=r.k
+LEFT JOIN #DailyFindings f ON f.sid=r.sid AND f.k=r.k
+WHERE r.problem IS NOT NULL OR (f.sid IS NOT NULL AND r.k BETWEEN 2 AND 5)
+ORDER BY CASE WHEN r.problem IS NOT NULL THEN 0 ELSE 1 END,s.target,r.k,f.item FOR XML PATH('tr'),TYPE));
+SET @healthNote=CONCAT(N'Collected ',CONVERT(char(19),GETDATE(),120),N' (report server time). ',
+ (SELECT COUNT(*) FROM @runs WHERE problem IS NOT NULL),N' checks unavailable. Counts reflect records visible to each SQL login.');
+DROP TABLE #DailyFindings;
+DROP TABLE #ReportDrives;
 DROP TABLE #driveSources;
 DROP TABLE #liveDrives;
+SET @subject=CONCAT(N'SQL Server Daily Health Report | ',CONVERT(char(10),GETDATE(),23));
+SET @html=CAST(N'' AS nvarchar(max))+
+N'<!doctype html><html><meta charset="utf-8"><body style="background:#f2f6fa;font:14px Arial;color:#183452;margin:16px"><div style="max-width:1020px;background:white;margin:auto;padding:22px"><div style="background:#142e4b;color:white;padding:20px">DBMONITOR &nbsp; / &nbsp; SQL SERVER<h1 style="margin:10px 0;font-size:25px">SQL Server Daily Health Report</h1>Growth period &nbsp; '+
+CONVERT(char(10),@first,23)+N' through '+CONVERT(char(10),@last,23)+
+N'</div><h2>Daily health by server</h2><p>' + @healthNote + N'</p><table border="1" cellpadding="7" cellspacing="0" width="100%" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#183452"><tr bgcolor="#deebf7"><th align="left">Server</th><th align="left">Instance / version</th><th align="left">Uptime</th><th align="left">Non-online DBs</th><th align="left">Backup review</th><th align="left">Failed jobs</th><th align="left">Blocked requests</th></tr>' + @healthSummary + N'</table>
+<p>Approximate uptime uses the tempdb creation time. Job IDs appear when job names cannot be read. Database state and blocking are current readings. Failed jobs count distinct jobs with failed runs started in the past 24 hours. Backup review counts online user databases without a regular full backup in local history during that period. Check replica backups and weekly schedules before acting.</p>
+<h2>Items to review</h2><p>Up to 100 items. Backup dates and job start times use each instance’s clock. N/A means the check was unavailable.</p><table border="1" cellpadding="7" cellspacing="0" width="100%" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#183452"><tr bgcolor="#deebf7"><th align="left">Server</th><th align="left">Check</th><th align="left">Item</th><th align="left">Details</th></tr>' + COALESCE(NULLIF(@details,N''),N'<tr><td colspan="4">No exceptions returned by available checks.</td></tr>') + N'</table><h2 style="font-size:19px;margin:26px 0 6px">Live disk space by server</h2><p>' + @note + N'</p><table width="100%" cellpadding="7" cellspacing="0" border="1" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#19334e"><tr bgcolor="#e5eef8"><th align="left">Server</th><th align="left">Drives read</th><th align="left">With capacity</th><th align="left">Free only</th><th align="left">Free GB</th><th align="left">Critical</th><th align="left">Warning</th></tr>' + @diskSummary + N'</table>
+<h2 style="font-size:19px">All reported drives</h2><p>Blue bars compare free GB with the largest free reading. Usage bars show the percentage used. Below 10% free is critical and below 20% is a warning. Drives without total capacity are excluded from alerts.</p><table width="100%" cellpadding="7" cellspacing="0" border="1" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#19334e"><tr bgcolor="#e5eef8"><th align="left">Server</th><th align="left">Drive</th><th align="left">Total GB</th><th align="left">Used GB</th><th align="left">Free GB</th><th align="left">Free GB comparison</th><th align="left">Free %</th><th align="left">Usage</th><th align="left">Status</th></tr>' + @disk + N'</table><h2 style="font-size:19px;margin:26px 0 6px">Storage over time</h2><p style="color:#50647D;margin:0 0 10px">Every seventh recorded day plus the first day. Bars use the peak daily size as their scale. Totals vary with the databases reporting each day.</p><table width="100%" cellpadding="8" cellspacing="0" border="1" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#19334e"><tr bgcolor="#e5eef8"><th align="left">Date</th><th align="left">Databases</th><th align="left">Total GB</th><th align="left">Storage</th></tr>'+
+@bars+
+N'</table><h2 style="font-size:19px;margin:26px 0 6px">Fastest-growing databases</h2><p style="color:#50647D;margin:0 0 10px">Up to 10 positive changes ranked by GB gained between each database’s first and last readings. See measurement dates below.</p><table width="100%" cellpadding="8" cellspacing="0" border="1" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#19334e"><tr bgcolor="#e5eef8"><th align="left">Server</th><th align="left">Database</th><th align="left">Gain GB</th><th align="left">Relative gain</th></tr>'+
+COALESCE(NULLIF(@top,N''),N'<tr><td colspan="4">No positive growth recorded.</td></tr>')+
+N'</table><h2 style="font-size:19px;margin:26px 0 6px">Server summary</h2><p style="color:#50647D;margin:0 0 10px">Only databases reporting on the latest date are counted. Grew and shrank compare their first and last readings.</p><table width="100%" cellpadding="8" cellspacing="0" border="1" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#19334e"><tr bgcolor="#e5eef8"><th align="left">Server</th><th align="left">Databases</th><th align="left">Latest GB</th><th align="left">Grew</th><th align="left">Shrank</th></tr>'+
+@summary+
+N'</table><h2 style="font-size:19px;margin:26px 0 6px">Database details</h2><p style="color:#50647D;margin:0 0 10px">Last reading per day, using 1,024 MB per GB. One day gives no change estimate. A zero starting size gives no percentage.</p><table width="100%" cellpadding="8" cellspacing="0" border="1" bordercolor="#dbe4ef" style="border-collapse:collapse;font:13px Arial;color:#19334e"><tr bgcolor="#e5eef8"><th align="left">Server</th><th align="left">Database</th><th align="left">First date</th><th align="left">Last date</th><th align="left">Days read</th><th align="left">First GB</th><th align="left">Last GB</th><th align="left">Change GB</th><th align="left">Change %</th></tr>'+
+@rows+
+N'</table></div></body></html>';
+IF @html IS NULL THROW 50003,'Report generation failed.',1;
+IF @SendMail=0 BEGIN SELECT @html AS HtmlPreview; RETURN; END;
+EXEC @rc=msdb.dbo.sp_send_dbmail
+ @profile_name=N'DBMail',@recipients=N'vsrivastava@shopwss.com',
+ @subject=@subject,@body=@html,@body_format='HTML',@mailitem_id=@id OUTPUT;
+IF @rc<>0 OR @id IS NULL THROW 50004,'Database Mail did not confirm queueing.',1;
+SELECT @id AS queued_mail_id;
+SELECT mailitem_id,sent_status,sent_date FROM msdb.dbo.sysmail_allitems WHERE mailitem_id=@id;
+-- Later check only the SELECT above with @id replaced by the returned number.
+
+
